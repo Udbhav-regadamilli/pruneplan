@@ -12,6 +12,10 @@ From the root of a JavaScript or TypeScript project:
 npx pruneplan
 ```
 
+Print the installed version with `npx pruneplan --version` (or `-v`).
+Preview and JSON scans can run without a lockfile or `packageManager` field.
+Package removal requires one of these to identify npm, pnpm, Yarn, or Bun.
+
 This only prints a plan. Apply selected candidates interactively:
 
 ```sh
@@ -43,6 +47,7 @@ The JSON report is written to stdout without progress text and starts with `sche
 - The default command is preview-only and does not modify files.
 - Interactive apply is item-selective; only selected files are removed and only selected dependencies are passed to your package manager.
 - Knip's auto-fixer operates across findings rather than an individual selected export. To ensure pruneplan never changes unselected exports or types, those candidates are displayed for manual review but are not automatically fixed.
+- Dependencies reported in a workspace manifest are shown for manual review. Automatic removal runs only against the scanned project's root manifest, so it cannot remove a same-named dependency from the wrong workspace. After review, remove these dependencies with the package manager for their owning workspace.
 - Unlisted dependencies, duplicate exports, and other Knip issue categories are surfaced as warnings and are never interpreted as install suggestions or automatic cleanup.
 - Configuration-like files are marked for extra review. Use Knip configuration (entries, workspaces, project patterns, or ignore settings) to correct analysis scope instead of assuming a flagged config file is dead.
 - Immediately before applying, pruneplan scans again. If findings changed, interactive users review/select against the updated plan; `--yes` aborts rather than applying a stale plan.

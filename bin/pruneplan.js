@@ -19,6 +19,7 @@ function parseArgs(argv) {
     else if (arg === '--yes' || arg === '-y') { options.apply = true; options.yes = true; }
     else if (arg === '--json') options.json = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--version' || arg === '-v') options.version = true;
     else if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
     else if (hasDirectory) throw new Error('Only one project path can be supplied.');
     else { options.directory = path.resolve(arg); hasDirectory = true; }
@@ -29,12 +30,20 @@ function parseArgs(argv) {
 function printHelp() {
   stdout.write(`pruneplan — review unused dependencies and dead code\n\n`);
   stdout.write(`Usage:\n  pruneplan [project-directory] [--apply] [--yes] [--json]\n\n`);
-  stdout.write(`Options:\n  --apply   Review and select individual cleanup candidates\n  --yes     Apply all safely actionable candidates without prompts\n  --json    Print the Knip findings as a JSON report\n  -h, --help  Show this help\n\n`);
+  stdout.write(`Options:\n  --apply       Review and select individual cleanup candidates\n  --yes         Apply all safely actionable candidates without prompts\n  --json        Print the Knip findings as a JSON report\n  -v, --version Show the installed package version\n  -h, --help    Show this help\n\n`);
 }
 
 async function readProject(directory) {
-  const packageJson = JSON.parse(await readFile(path.join(directory, 'package.json'), 'utf8'));
-  return { packageJson };
+  let contents;
+  try {
+    contents = await readFile(path.join(directory, 'package.json'), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+      throw new Error(`No package.json found in ${directory}. Run this command from a JavaScript or TypeScript project root.`);
+    }
+    throw error;
+  }
+  return { packageJson: JSON.parse(contents) };
 }
 
 async function detectPackageManager(directory, packageJson) {
@@ -43,7 +52,7 @@ async function detectPackageManager(directory, packageJson) {
   }
   const declared = packageJson.packageManager?.split('@')[0];
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(declared)) return declared;
-  throw new Error('Could not detect the package manager. Add a lockfile or packageManager field to package.json.');
+  return null;
 }
 
 async function findKnip(directory) {
@@ -84,7 +93,11 @@ function collectPlan(report) {
     }
     for (const category of ['dependencies', 'devDependencies']) {
       for (const item of issue[category] ?? []) {
-        dependencies.set(`${category}:${item.name}`, { kind: 'dependency', name: item.name, category, file, reason: `Knip reported an unused ${category === 'dependencies' ? 'dependency' : 'dev dependency'}` });
+        const manualOnly = path.normalize(file) !== 'package.json';
+        dependencies.set(`${file}:${category}:${item.name}`, {
+          kind: 'dependency', name: item.name, category, file, manualOnly,
+          reason: `Knip reported an unused ${category === 'dependencies' ? 'dependency' : 'dev dependency'}${manualOnly ? '; review it in its workspace' : ''}`,
+        });
       }
     }
     for (const [category, items] of Object.entries(issue)) {
@@ -101,12 +114,12 @@ function planSummary(plan) {
   return JSON.stringify(plan.candidates.map(({ kind, file, name, category }) => [kind, file, name, category]).sort());
 }
 
-function displayPlan(plan, manager, knip) {
+function displayPlan(plan, knip) {
   stdout.write(`\nKnip ${knip.version ?? 'version unavailable'} (${knip.source}) found ${plan.candidates.length} cleanup candidate${plan.candidates.length === 1 ? '' : 's'}.\n`);
   if (!plan.candidates.length) stdout.write('No supported cleanup candidates found.\n');
   for (const item of plan.candidates) {
-    const target = item.kind === 'dependency' ? `${item.name} (${item.category}, ${manager})` : item.kind === 'file' ? item.file : `${item.name} in ${item.file} (${item.category})`;
-    const action = item.kind === 'export' ? 'manual review only' : 'selectable';
+    const target = item.kind === 'dependency' ? `${item.name} (${item.category}, ${item.file})` : item.kind === 'file' ? item.file : `${item.name} in ${item.file} (${item.category})`;
+    const action = item.kind === 'export' || item.manualOnly ? 'manual review only' : 'selectable';
     stdout.write(`  ${item.id}. [${item.kind}; ${action}] ${target}${item.reviewFirst ? ' — configuration-like file: review carefully' : ''}\n`);
   }
   if (plan.warnings.length) {
@@ -122,7 +135,7 @@ async function promptLine(question) {
 }
 
 async function selectCandidates(plan, yes) {
-  const selectable = plan.candidates.filter((item) => item.kind !== 'export');
+  const selectable = plan.candidates.filter((item) => item.kind !== 'export' && !item.manualOnly);
   if (yes) return selectable.filter((item) => !item.reviewFirst);
   if (!selectable.length) return [];
   stdout.write('\nChoose item numbers to apply, separated by commas (or press Enter for none). Configuration-like files require explicit selection.\n');
@@ -188,10 +201,16 @@ async function removeSelectedFiles(directory, selected) {
   }
 }
 
-async function runChecks(directory, packageJson) {
+async function runChecks(directory, packageJson, manager) {
   const available = CHECK_SCRIPTS.filter((name) => typeof packageJson.scripts?.[name] === 'string');
   if (!available.length) { stdout.write('\nNo typecheck, lint, test, or build scripts found; skipped validation.\n'); return true; }
-  const manager = await detectPackageManager(directory, packageJson);
+  if (!manager) {
+    manager = await detectPackageManager(directory, packageJson);
+    if (!manager) {
+      manager = 'npm';
+      stdout.write('\nNo package manager detected; using npm to run validation scripts.\n');
+    }
+  }
   stdout.write(`\nRunning checks with ${manager}: ${available.join(', ')}\n`);
   for (const name of available) {
     const result = runPackageManager(manager, ['run', name], directory);
@@ -222,9 +241,13 @@ async function getKnipVersion(directory) {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) return printHelp();
+  if (options.version) {
+    const metadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    stdout.write(`${metadata.version}\n`);
+    return;
+  }
   const directory = path.resolve(options.directory);
   const { packageJson } = await readProject(directory);
-  const manager = await detectPackageManager(directory, packageJson);
   const knip = await findKnip(directory);
   knip.version = await getKnipVersion(directory);
 
@@ -235,7 +258,7 @@ async function main() {
     stdout.write(`${JSON.stringify({ schemaVersion: 1, knip: { version: knip.version, source: knip.source }, ...plan }, null, 2)}\n`);
     return;
   }
-  displayPlan(plan, manager, knip);
+  displayPlan(plan, knip);
   if (!options.apply || !plan.candidates.length) {
     if (plan.candidates.length) stdout.write('\nPreview only. Run with --apply to select candidates.\n');
     return;
@@ -248,14 +271,14 @@ async function main() {
   stdout.write(`Available validation scripts: ${checks.length ? checks.join(', ') : 'none'}\n`);
 
   let selected = await selectCandidates(plan, options.yes);
-  if (!selected.length) { stdout.write('No automatically applicable items selected. Exports and types are shown for manual review and will not be auto-fixed.\n'); return; }
+  if (!selected.length) { stdout.write('No automatically applicable items selected. Exports, types, and workspace dependencies require manual review.\n'); return; }
 
   // Re-scan immediately before changes. If Knip's result changed, interactive users must select again;
   // --yes aborts rather than silently applying a plan different from the one it approved.
   const currentPlan = collectPlan(await scanProject(directory, knip));
   if (planSummary(currentPlan) !== planSummary(plan)) {
     if (options.yes) throw new Error('Knip findings changed since the preview. Re-run pruneplan and review the updated plan.');
-    displayPlan(currentPlan, manager, knip);
+    displayPlan(currentPlan, knip);
     selected = await selectCandidates(currentPlan, false);
     if (!selected.length) { stdout.write('No changes made.\n'); return; }
     const verifiedPlan = collectPlan(await scanProject(directory, knip));
@@ -267,14 +290,18 @@ async function main() {
 
   // Knip's fixer applies fixes globally, so export/type candidates are intentionally never passed to it.
   // File removals and package removals are scoped to explicit selection only.
-  await removeSelectedFiles(directory, selected);
   const packages = [...new Set(selected.filter((item) => item.kind === 'dependency').map((item) => item.name))];
+  const manager = packages.length ? await detectPackageManager(directory, packageJson) : null;
+  if (packages.length && !manager) {
+    throw new Error('Could not detect the package manager for removal. Add a lockfile or packageManager field to package.json. No changes made.');
+  }
+  await removeSelectedFiles(directory, selected);
   if (packages.length) {
     stdout.write(`\nRemoving selected packages with ${manager}: ${packages.join(', ')}\n`);
     const result = runPackageManager(manager, managerRemoveArgs(manager, packages), directory);
     if (result.status !== 0) throw new Error('Package manager removal failed. Review the current working tree before continuing.');
   }
-  const checksPassed = await runChecks(directory, packageJson);
+  const checksPassed = await runChecks(directory, packageJson, manager);
   stdout.write('\nSelected cleanup applied. Review the result with `git diff` before committing.\n');
   if (!checksPassed) process.exitCode = 1;
 }
